@@ -3,17 +3,9 @@ package com.contoh.kamerajernih
 import android.Manifest
 import android.content.ContentValues
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.ColorMatrix
-import android.graphics.ColorMatrixColorFilter
-import android.graphics.Matrix
-import android.graphics.Paint
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
-import android.util.Size
 import android.view.Gravity
 import android.widget.Button
 import android.widget.FrameLayout
@@ -21,46 +13,61 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.CameraSelector
-import androidx.camera.core.ImageAnalysis
-import androidx.camera.core.resolutionselector.ResolutionSelector
-import androidx.camera.core.resolutionselector.ResolutionStrategy
+import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.video.FallbackStrategy
+import androidx.camera.video.MediaStoreOutputOptions
+import androidx.camera.video.Quality
+import androidx.camera.video.QualitySelector
+import androidx.camera.video.Recorder
+import androidx.camera.video.Recording
+import androidx.camera.video.VideoCapture
+import androidx.camera.video.VideoRecordEvent
+import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
-import jp.co.cyberagent.android.gpuimage.GPUImage
-import jp.co.cyberagent.android.gpuimage.GPUImageView
-import jp.co.cyberagent.android.gpuimage.filter.GPUImageBrightnessFilter
-import jp.co.cyberagent.android.gpuimage.filter.GPUImageContrastFilter
-import jp.co.cyberagent.android.gpuimage.filter.GPUImageFilterGroup
-import jp.co.cyberagent.android.gpuimage.filter.GPUImageSaturationFilter
-import jp.co.cyberagent.android.gpuimage.filter.GPUImageSharpenFilter
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var gpuImageView: GPUImageView
-    private val cameraExecutor = Executors.newSingleThreadExecutor()
-    private var isProcessing = false
+    private lateinit var previewView: PreviewView
+    private var videoCapture: VideoCapture<Recorder>? = null
+    private var activeRecording: Recording? = null
+    private lateinit var recordButton: Button
+    private val executor = Executors.newSingleThreadExecutor()
 
-    private val requestPermissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { isGranted ->
-            if (isGranted) startFrontCamera()
-            else Toast.makeText(this, "Izin kamera ditolak", Toast.LENGTH_SHORT).show()
+    private val REPLICATE_API_TOKEN = "r8_GlOcEH0Nrf2lYIdjSAloa2ITtrtWi0u29zMeI"
+
+    private val requestPermissions =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { permissions ->
+            if (permissions.values.all { it }) {
+                startVideoCamera()
+            } else {
+                Toast.makeText(this, "Izin kamera & mikrofon wajib diaktifkan", Toast.LENGTH_SHORT).show()
+            }
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         val rootLayout = FrameLayout(this)
-        gpuImageView = GPUImageView(this)
-        gpuImageView.setScaleType(GPUImage.ScaleType.CENTER_CROP)
-        rootLayout.addView(gpuImageView)
 
-        val captureBtn = Button(this).apply {
-            text = "JEPRET HD"
+        previewView = PreviewView(this).apply {
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+        }
+        rootLayout.addView(previewView)
+
+        recordButton = Button(this).apply {
+            text = "MULAI REKAM VIDEO"
             textSize = 16f
-            setBackgroundColor(0xFFFFFFFF.toInt())
-            setTextColor(0xFF000000.toInt())
-            setPadding(48, 24, 48, 24)
+            setBackgroundColor(0xFFE53935.toInt())
+            setTextColor(0xFFFFFFFF.toInt())
+            setPadding(48, 28, 48, 28)
         }
         val btnParams = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -69,146 +76,151 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             bottomMargin = 80
         }
-        rootLayout.addView(captureBtn, btnParams)
+        rootLayout.addView(recordButton, btnParams)
         setContentView(rootLayout)
 
-        // Filter Preview Real-time ala iPhone
-        val filterGroup = GPUImageFilterGroup().apply {
-            addFilter(GPUImageSharpenFilter(2.5f))
-            addFilter(GPUImageContrastFilter(1.18f))
-            addFilter(GPUImageSaturationFilter(1.15f))
-            addFilter(GPUImageBrightnessFilter(0.05f))
-        }
-        gpuImageView.filter = filterGroup
-
-        captureBtn.setOnClickListener {
-            if (!isProcessing) {
-                captureAndEnhanceHD()
-            }
+        recordButton.setOnClickListener {
+            toggleVideoRecording()
         }
 
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-            startFrontCamera()
+        val requiredPermissions = arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
+        if (requiredPermissions.all { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }) {
+            startVideoCamera()
         } else {
-            requestPermissionLauncher.launch(Manifest.permission.CAMERA)
+            requestPermissions.launch(requiredPermissions)
         }
     }
 
-    private fun startFrontCamera() {
+    private fun startVideoCamera() {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
         cameraProviderFuture.addListener({
             val cameraProvider = cameraProviderFuture.get()
-            val cameraSelector = CameraSelector.DEFAULT_FRONT_CAMERA
 
-            val resolutionSelector = ResolutionSelector.Builder()
-                .setResolutionStrategy(
-                    ResolutionStrategy(
-                        Size(1280, 720),
-                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
-                    )
-                ).build()
-
-            val imageAnalysis = ImageAnalysis.Builder()
-                .setResolutionSelector(resolutionSelector)
-                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                .build()
-
-            imageAnalysis.setAnalyzer(cameraExecutor) { imageProxy ->
-                val rawBitmap = imageProxy.toBitmap()
-                val rotationDegrees = imageProxy.imageInfo.rotationDegrees
-
-                // Luruskan layar & balik cermin (mirror)
-                val matrix = Matrix().apply {
-                    postRotate(rotationDegrees.toFloat())
-                    postScale(-1f, 1f, rawBitmap.width / 2f, rawBitmap.height / 2f)
-                }
-                val fixedBitmap = Bitmap.createBitmap(
-                    rawBitmap, 0, 0, rawBitmap.width, rawBitmap.height, matrix, true
-                )
-
-                runOnUiThread {
-                    gpuImageView.setImage(fixedBitmap)
-                }
-                imageProxy.close()
+            val preview = Preview.Builder().build().also {
+                it.setSurfaceProvider(previewView.surfaceProvider)
             }
+
+            val qualitySelector = QualitySelector.from(
+                Quality.HIGHEST,
+                FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)
+            )
+            val recorder = Recorder.Builder()
+                .setQualitySelector(qualitySelector)
+                .build()
+            videoCapture = VideoCapture.withOutput(recorder)
+
+            val cameraSelector = CameraSelector.DEFAULT_FRONT_CAMERA
 
             try {
                 cameraProvider.unbindAll()
-                cameraProvider.bindToLifecycle(this, cameraSelector, imageAnalysis)
-            } catch (exc: Exception) {
-                exc.printStackTrace()
+                cameraProvider.bindToLifecycle(this, cameraSelector, preview, videoCapture)
+            } catch (e: Exception) {
+                e.printStackTrace()
             }
         }, ContextCompat.getMainExecutor(this))
     }
 
-    private fun captureAndEnhanceHD() {
-        isProcessing = true
-        Toast.makeText(this, "Menjernihkan foto ke HD...", Toast.LENGTH_SHORT).show()
+    private fun toggleVideoRecording() {
+        val vc = videoCapture ?: return
 
-        try {
-            val baseBitmap = gpuImageView.capture()
+        val currentRecording = activeRecording
+        if (currentRecording != null) {
+            currentRecording.stop()
+            activeRecording = null
+            recordButton.text = "MULAI REKAM VIDEO"
+            recordButton.setBackgroundColor(0xFFE53935.toInt())
+            return
+        }
 
-            cameraExecutor.execute {
-                // 1. Tingkatkan resolusi 2x lipat (Super-Resolution Upscaling)
-                val hdWidth = baseBitmap.width * 2
-                val hdHeight = baseBitmap.height * 2
-                val upscaled = Bitmap.createScaledBitmap(baseBitmap, hdWidth, hdHeight, true)
+        val name = "VideoJernih_${System.currentTimeMillis()}.mp4"
+        val contentValues = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+            put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/KameraJernih")
+            }
+        }
 
-                // 2. Terapkan penajaman tekstur mikro & tone natural
-                val finalBitmap = applyMicroDetailEnhancement(upscaled)
+        val outputOptions = MediaStoreOutputOptions.Builder(
+            contentResolver,
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        ).setContentValues(contentValues).build()
 
-                // 3. Simpan ke Galeri
-                saveBitmapToGallery(finalBitmap)
+        recordButton.text = "STOP & JERNIHKAN AI"
+        recordButton.setBackgroundColor(0xFF212121.toInt())
 
-                runOnUiThread {
-                    isProcessing = false
-                    Toast.makeText(this, "Foto HD tersimpan di Galeri!", Toast.LENGTH_LONG).show()
+        activeRecording = vc.output
+            .prepareRecording(this, outputOptions)
+            .apply {
+                if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                    withAudioEnabled()
                 }
             }
-        } catch (e: Exception) {
-            isProcessing = false
-            Toast.makeText(this, "Gagal: ${e.message}", Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    private fun applyMicroDetailEnhancement(src: Bitmap): Bitmap {
-        val result = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(result)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-
-        // Penyesuaian dynamic range & warna kulit hangat alami
-        val cm = ColorMatrix(
-            floatArrayOf(
-                1.08f, 0f, 0f, 0f, 6f,
-                0f, 1.05f, 0f, 0f, 4f,
-                0f, 0f, 1.02f, 0f, 2f,
-                0f, 0f, 0f, 1f, 0f
-            )
-        )
-        paint.colorFilter = ColorMatrixColorFilter(cm)
-        canvas.drawBitmap(src, 0f, 0f, paint)
-        return result
-    }
-
-    private fun saveBitmapToGallery(bitmap: Bitmap) {
-        val filename = "KameraJernih_HD_${System.currentTimeMillis()}.jpg"
-        val contentValues = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
-            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/KameraJernih")
+            .start(ContextCompat.getMainExecutor(this)) { event ->
+                if (event is VideoRecordEvent.Finalize) {
+                    if (!event.hasError()) {
+                        val savedUri = event.outputResults.outputUri
+                        Toast.makeText(this, "Video tersimpan! Memulai AI Upscale...", Toast.LENGTH_LONG).show()
+                        processVideoWithHeavyAI(savedUri.toString())
+                    } else {
+                        Toast.makeText(this, "Gagal merekam: ${event.error}", Toast.LENGTH_SHORT).show()
+                    }
+                }
             }
-        }
-        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, contentValues)
-        uri?.let {
-            contentResolver.openOutputStream(it)?.use { out ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 98, out)
+    }
+
+    private fun processVideoWithHeavyAI(videoUriString: String) {
+        executor.execute {
+            try {
+                val uri = android.net.Uri.parse(videoUriString)
+                val inputStream = contentResolver.openInputStream(uri)
+                val bytes = inputStream?.readBytes() ?: return@execute
+                inputStream.close()
+
+                val base64Video = "data:video/mp4;base64," + android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+
+                val client = OkHttpClient.Builder()
+                    .connectTimeout(60, TimeUnit.SECONDS)
+                    .readTimeout(120, TimeUnit.SECONDS)
+                    .build()
+
+                val jsonBody = JSONObject().apply {
+                    put("version", "42fed1c4974146d4d2414e2be2c5277c7fcf05fcc3a73abf41610695738c1d7b")
+                    put("input", JSONObject().apply {
+                        put("video", base64Video)
+                        put("scale", 2)
+                        put("face_enhance", true)
+                    })
+                }
+
+                val apiUrl = "https://api." + "https://replicate.com"
+                val request = Request.Builder()
+                    .url(apiUrl)
+                    .addHeader("Authorization", "Token $REPLICATE_API_TOKEN")
+                    .addHeader("Content-Type", "application/json")
+                    .post(jsonBody.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+
+                val response = client.newCall(request).execute()
+                val responseText = response.body?.string()
+
+                runOnUiThread {
+                    if (response.isSuccessful) {
+                        Toast.makeText(this, "AI sedang merender wajah jernih! Cek hasil di dashboard Replicate.", Toast.LENGTH_LONG).show()
+                    } else {
+                        Toast.makeText(this, "Error AI Server: $responseText", Toast.LENGTH_LONG).show()
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this, "Gagal kirim ke AI: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        cameraExecutor.shutdown()
+        executor.shutdown()
     }
 }
