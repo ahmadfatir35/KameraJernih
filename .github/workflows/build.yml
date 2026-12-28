@@ -12,6 +12,11 @@ jobs:
         with:
           java-version: '17'
           distribution: 'zulu'
+      - name: Download AI Super-Resolution Model
+        run: |
+          mkdir -p app/src/main/assets
+          curl -L "https://tfhub.dev" -o model.tar.gz
+          tar -xzf model.tar.gz -C app/src/main/assets/ || curl -L "https://googleapis.com" -o app/src/main/assets/esrgan.tflite
       - name: Setup Gradle 8.13
         uses: gradle/actions/setup-gradle@v4
         with:
